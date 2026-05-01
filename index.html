@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>軍艦棋雲端戰情室</title>
+    <!-- 使用 Firebase SDK 9 (相容模式) -->
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+    <style>
+        :root { --primary: #f1c40f; --white-team: #ecf0f1; --black-team: #9b59b6; --bg: #1a1a1a; }
+        body { font-family: 'PingFang TC', 'Microsoft JhengHei', sans-serif; background: var(--bg); color: white; display: flex; flex-direction: column; align-items: center; margin: 0; padding: 10px; }
+        .hidden { display: none !important; }
+        
+        .game-layout { display: flex; flex-wrap: wrap; justify-content: center; gap: 15px; width: 100%; }
+        .grid-container { background: #222; padding: 10px; border-radius: 8px; border: 1px solid #444; text-align: center; }
+        .grid { display: grid; grid-template-columns: repeat(10, 30px); gap: 2px; margin-top: 5px; }
+        .cell { width: 30px; height: 30px; background: #333; border: 1px solid #444; display: flex; align-items: center; justify-content: center; cursor: pointer; font-size: 10px; }
+        
+        /* 視覺狀態 */
+        .ship-w { background: rgba(236, 240, 241, 0.25) !important; border: 1px solid var(--white-team); }
+        .ship-b { background: rgba(155, 89, 182, 0.25) !important; border: 1px solid var(--black-team); }
+        .hit { background: #c0392b !important; animation: pulse 0.5s; }
+        .hit::after { content: '🚢'; }
+        .miss { background: #7f8c8d !important; opacity: 0.6; }
+        .decoy { border: 2px dashed var(--primary); }
+
+        @keyframes pulse { 0% { transform: scale(1); } 50% { transform: scale(1.2); } 100% { transform: scale(1); } }
+
+        #log-panel { width: 100%; max-width: 500px; height: 120px; background: #000; border: 1px solid var(--primary); overflow-y: auto; padding: 10px; font-family: monospace; margin: 10px 0; font-size: 12px; line-height: 1.5; }
+        button { background: var(--primary); color: #000; border: none; padding: 10px 20px; font-weight: bold; cursor: pointer; border-radius: 5px; margin: 5px; transition: 0.2s; }
+        button:hover { opacity: 0.8; }
+        input, select { padding: 10px; border-radius: 5px; border: none; margin: 5px; }
+        .tag { font-weight: bold; padding: 4px 8px; border-radius: 4px; display: inline-block; margin-bottom: 5px; }
+    </style>
+</head>
+<body>
+
+    <div id="login-screen">
+        <h2>🚢 TWM 軍艦棋對抗賽</h2>
+        <input type="text" id="username" placeholder="玩家名稱">
+        <select id="team-select">
+            <option value="White">白隊</option>
+            <option value="Black">黑隊</option>
+        </select>
+        <button onclick="handleLogin()">進入系統</button>
+        <div style="font-size:12px; margin-top:10px; opacity:0.6;">(輸入 duclin 進入主持人模式)</div>
+    </div>
+
+    <div id="game-screen" class="hidden">
+        <h3 id="view-title">戰情室預備中...</h3>
+        
+        <div id="admin-ctrl" class="hidden">
+            <button onclick="toggleAttack()" id="btn-toggle">載入中...</button>
+            <button onclick="resetGame()" style="background:#e74c3c; color:white;">重置遊戲</button>
+        </div>
+
+        <div class="game-layout">
+            <div class="grid-container">
+                <div class="tag" id="label-a" style="background:#444">海域 A</div>
+                <div class="grid" id="grid-a"></div>
+            </div>
+            <div class="grid-container">
+                <div class="tag" id="label-b" style="background:#444">海域 B</div>
+                <div class="grid" id="grid-b"></div>
+            </div>
+        </div>
+
+        <div id="log-panel"></div>
+        <div id="player-action-area" style="text-align:center;">
+            <div id="status-tag" style="margin-bottom:10px; color:var(--primary); font-weight:bold;"></div>
+            <button onclick="alert('點擊對手海域格子進行攻擊。擊沉可選獎勵：\\n1. 連續攻擊\\n2. 防禦下一輪\\n3. 部署誘敵艦')">遊戲說明 (?)</button>
+        </div>
+    </div>
+
+    <script>
+        // --- Firebase 初始化 ---
+        const firebaseConfig = {
+            apiKey: "AIzaSyDOnBVT-O-IRMKFBquzYLPsx9C94cMQ6AE",
+            authDomain: "twmgame-92186.firebaseapp.com",
+            databaseURL: "https://twmgame-92186-default-rtdb.firebaseio.com/", // 注意：通常需要手動加上 databaseURL
+            projectId: "twmgame-92186",
+            appId: "1:611240332765:web:c60d308036bece68f3ba34"
+        };
+        firebase.initializeApp(firebaseConfig);
+        const db = firebase.database();
+
+        let myId = localStorage.getItem('twm_ship_uid');
+        let isHost = false;
+        let myTeam = "";
+
+        async function handleLogin() {
+            const name = document.getElementById('username').value.trim();
+            const team = document.getElementById('team-select').value;
+
+            if (name === "duclin") {
+                isHost = true;
+                return startUI();
+            }
+
+            // 檢查是否為重連
+            if (!name && myId) {
+                const snap = await db.ref('players/' + myId).once('value');
+                if (snap.exists()) { 
+                    myTeam = snap.val().team;
+                    return startUI(); 
+                }
+            }
+
+            if (!name) { alert("請輸入名稱"); return; }
+
+            // 分配 ID (W01, B01...)
+            const prefix = team === "White" ? "W" : "B";
+            const snap = await db.ref('players').once('value');
+            const players = snap.val() || {};
+            const count = Object.keys(players).filter(k => k.startsWith(prefix)).length;
+            const newId = `${prefix}${String(count + 1).padStart(2, '0')}`;
+            
+            myId = newId;
+            myTeam = team;
+            localStorage.setItem('twm_ship_uid', myId);
+
+            // 隨機軍艦配置 (5格)
+            const ships = [];
+            while(ships.length < 5) {
+                let r = Math.floor(Math.random() * 100);
+                if(!ships.includes(r)) ships.push(r);
+            }
+
+            await db.ref('players/' + myId).set({
+                id: myId, name: name, team: team, ships: ships
+            });
+            await addLog(`[系統] 玩家 ${name}(${myId}) 已部署進入 ${team === 'White' ? '白隊' : '黑隊'}`);
+            startUI();
+        }
+
+        function startUI() {
+            document.getElementById('login-screen').classList.add('hidden');
+            document.getElementById('game-screen').classList.remove('hidden');
+            
+            const labelA = document.getElementById('label-a');
+            const labelB = document.getElementById('label-b');
+
+            if(isHost) {
+                document.getElementById('admin-ctrl').classList.remove('hidden');
+                document.getElementById('view-title').innerText = "主持人上帝視角";
+                labelA.innerText = "白隊海域 (上帝視角)"; labelA.style.background = "#fff"; labelA.style.color = "#000";
+                labelB.innerText = "黑隊海域 (上帝視角)"; labelB.style.background = "#9b59b6"; labelB.style.color = "#fff";
+            } else {
+                document.getElementById('view-title').innerText = `玩家：${myId}`;
+                labelA.innerText = "敵方海域 (攻擊區)";
+                labelB.innerText = "己方海域 (雷達防禦)";
+            }
+
+            initGrid('grid-a');
+            initGrid('grid-b');
+            listenFirebase();
+        }
+
+        function initGrid(id) {
+            const container = document.getElementById(id);
+            container.innerHTML = '';
+            for(let i=0; i<100; i++) {
+                let cell = document.createElement('div');
+                cell.className = 'cell';
+                cell.id = `${id}-${i}`;
+                if(id === 'grid-a' && !isHost) cell.onclick = () => doAttack(i);
+                container.appendChild(cell);
+            }
+        }
+
+        function listenFirebase() {
+            db.ref('/').on('value', snap => {
+                const data = snap.val() || {};
+                const players = data.players || {};
+                const attacks = data.attacks || {};
+
+                // 更新控制按鈕
+                const btn = document.getElementById('btn-toggle');
+                btn.innerText = data.isAttackOpen ? "🔔 關閉攻擊" : "🔕 開啟攻擊";
+                btn.style.background = data.isAttackOpen ? "#2ecc71" : "#f1c40f";
+
+                // 更新日誌
+                document.getElementById('log-panel').innerHTML = (data.logs || []).reverse().join('<br>');
+                
+                // 清除棋盤標記
+                document.querySelectorAll('.cell').forEach(c => c.classList.remove('ship-w', 'ship-b', 'hit', 'miss'));
+
+                // 渲染軍艦
+                if(isHost) {
+                    Object.values(players).forEach(p => {
+                        const targetGrid = (p.team === "White") ? "grid-a" : "grid-b";
+                        p.ships.forEach(s => document.getElementById(`${targetGrid}-${s}`).classList.add(p.team === "White" ? "ship-w" : "ship-b"));
+                    });
+                } else if(players[myId]) {
+                    players[myId].ships.forEach(s => document.getElementById(`grid-b-${s}`).classList.add("ship-w"));
+                }
+
+                // 渲染攻擊標記
+                Object.values(attacks).forEach(atk => {
+                    const cellA = document.getElementById(`grid-a-${atk.pos}`);
+                    const cellB = document.getElementById(`grid-b-${atk.pos}`);
+                    if(cellA) cellA.classList.add(atk.res === '擊沉' ? 'hit' : 'miss');
+                    if(cellB) cellB.classList.add(atk.res === '擊沉' ? 'hit' : 'miss');
+                });
+
+                document.getElementById('status-tag').innerText = data.isAttackOpen ? "● 攻擊開放中！" : "○ 停火中，等待主持人...";
+            });
+        }
+
+        async function doAttack(pos) {
+            const openSnap = await db.ref('isAttackOpen').once('value');
+            if(!openSnap.val()) { alert("尚未開啟本輪攻擊"); return; }
+
+            const pSnap = await db.ref('players').once('value');
+            const players = pSnap.val() || {};
+            const enemyTeam = (myTeam === "White") ? "Black" : "White";
+            
+            let hitId = null;
+            for(let id in players) {
+                if(players[id].team === enemyTeam && players[id].ships.includes(pos)) {
+                    hitId = id; break;
+                }
+            }
+
+            const res = hitId ? "擊沉" : "未擊中";
+            await db.ref('attacks').push({ from: myId, pos, res });
+            
+            let msg = `[戰報] ${myId} 攻擊座標 ${pos} -> ${res}`;
+            if(hitId) {
+                msg += ` (命中 ${players[hitId].name}!)`;
+                alert("🎉 擊沉敵艦！請回報主持人選擇：1.連擊 2.防禦 3.誘敵艦");
+            }
+            await addLog(msg);
+        }
+
+        async function toggleAttack() {
+            const snap = await db.ref('isAttackOpen').once('value');
+            await db.ref('isAttackOpen').set(!snap.val());
+        }
+
+        async function addLog(msg) {
+            const snap = await db.ref('logs').once('value');
+            let logs = snap.val() || [];
+            logs.push(msg);
+            if(logs.length > 30) logs.shift();
+            await db.ref('logs').set(logs);
+        }
+
+        async function resetGame() {
+            if(confirm("確定要重置所有戰場資訊嗎？")) {
+                await db.ref('/').set({ isAttackOpen: false, logs: ["戰場已重置。"] });
+                location.reload();
+            }
+        }
+
+        if(myId) {
+            document.getElementById('username').value = ""; // 清空方便手動重連或新登入
+            handleLogin(); 
+        }
+    </script>
+</body>
+</html>
